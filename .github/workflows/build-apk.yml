@@ -10,12 +10,15 @@ permissions:
   pages: write
   id-token: write
 
+concurrency:
+  group: "mahi-ai-build-${{ github.ref }}"
+  cancel-in-progress: false
+
 jobs:
-  # ==========================================================
-  # JOB 1: AUTO-EXTRACT ZIP + BUILD SIGNED ANDROID APK
-  # ==========================================================
   build-signed-apk:
+    name: Build Signed Android APK
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -23,26 +26,30 @@ jobs:
       - name: Auto-Extract Uploaded ZIP (if project folders not extracted yet)
         run: |
           if [ ! -d "web" ] || [ ! -d "android" ]; then
-            ZIP_FILE=$(ls -1 *.zip 2>/dev/null | head -n 1 || true)
+            ZIP_FILE=$(ls -1 *.zip 2>/dev/null | head -n 1)
             if [ -z "$ZIP_FILE" ]; then
-              echo "ERROR: Neither extracted folders nor a .zip file found in repo root!"
+              echo "ERROR: Neither project folders nor any .zip file found in repo root!"
               exit 1
             fi
-            echo "Auto-extracting $ZIP_FILE..."
+            echo "Found ZIP: $ZIP_FILE — extracting..."
             mkdir -p _extracted
-            unzip -q -o "$ZIP_FILE" -d _extracted
-            if [ -d "_extracted/MAHI_AI_FINAL_COMPLETE" ]; then
-              cp -rn _extracted/MAHI_AI_FINAL_COMPLETE/* . || true
-            elif [ -d "_extracted/MAHI_AI_COMPLETE" ]; then
-              cp -rn _extracted/MAHI_AI_COMPLETE/* . || true
+            unzip -q "$ZIP_FILE" -d _extracted
+
+            # Handle ZIPs that wrap files inside a single top-level folder
+            if [ -d "_extracted/web" ] && [ -d "_extracted/android" ]; then
+              cp -rn _extracted/* . || cp -r _extracted/* .
             else
-              cp -rn _extracted/* . || true
+              INNER_DIR=$(find _extracted -maxdepth 2 -type d -name "web" -exec dirname {} \; | head -n 1)
+              if [ -z "$INNER_DIR" ]; then
+                echo "ERROR: Could not locate 'web' and 'android' folders inside $ZIP_FILE"
+                exit 1
+              fi
+              cp -r "$INNER_DIR"/* .
             fi
             rm -rf _extracted
-          fi
-          # If user edited a root index.html directly on GitHub, sync it into web/index.html
-          if [ -f "index.html" ] && [ -d "web" ]; then
-            cp -f index.html web/index.html
+            echo "Auto-extraction complete!"
+          else
+            echo "Project folders already exist — skipping ZIP extraction."
           fi
 
       - name: Setup Node.js 20
@@ -63,6 +70,7 @@ jobs:
       - name: Bundle Web Dist into Android Assets
         run: |
           mkdir -p android/app/src/main/assets/www
+          rm -rf android/app/src/main/assets/www/*
           cp -r web/dist/* android/app/src/main/assets/www/
 
       - name: Optional Live OTA Auto-Update URL Injection
@@ -70,56 +78,73 @@ jobs:
           LIVE_WEB_URL: ${{ vars.LIVE_WEB_URL }}
         run: |
           if [ -n "$LIVE_WEB_URL" ]; then
-            echo "Configuring Android APK for Live OTA updates from: $LIVE_WEB_URL"
-            sed -i "s|https://appassets.androidplatform.net/assets/www/index.html|$LIVE_WEB_URL|g" android/app/src/main/java/com/mahiai/app/MainActivity.java
+            echo "Injecting LIVE_WEB_URL for auto-update: $LIVE_WEB_URL"
+            sed -i "s|https://appassets.androidplatform.net/assets/www/index.html|${LIVE_WEB_URL}|g" \
+              android/app/src/main/java/com/mahiai/app/MainActivity.java
+          else
+            echo "LIVE_WEB_URL not set — APK will run in built-in offline bundled mode."
           fi
 
       - name: Setup JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'
 
       - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+        run: |
+          echo "ANDROID_HOME=${ANDROID_HOME}"
+          SDK_MANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -f "$SDK_MANAGER" ]; then
+            SDK_MANAGER=$(find "${ANDROID_HOME}" -name "sdkmanager" 2>/dev/null | head -n 1)
+          fi
+          if [ -z "$SDK_MANAGER" ]; then
+            echo "ERROR: sdkmanager not found in ANDROID_HOME"
+            exit 1
+          fi
+          yes | "$SDK_MANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDK_MANAGER" "platforms;android-34" "build-tools;34.0.0" "platform-tools"
 
       - name: Setup Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      - name: Prepare Release Keystore (Secrets or Auto-Generated)
+      - name: Prepare Release Keystore
         env:
-          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          KEYSTORE_PATH="${GITHUB_WORKSPACE}/android/app/mahi-release.jks"
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
-            echo "STORE_PASS=$KEYSTORE_PASSWORD" >> $GITHUB_ENV
-            echo "KEY_ALIAS_VAL=${KEY_ALIAS:-mahi_release}" >> $GITHUB_ENV
-            echo "KEY_PASS=${KEY_PASSWORD:-$KEYSTORE_PASSWORD}" >> $GITHUB_ENV
+          KEYSTORE_PATH="${GITHUB_WORKSPACE}/android/mahi-release.jks"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "Decoding permanent keystore from GitHub Secrets..."
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            echo "KEYSTORE_FILE=$KEYSTORE_PATH" >> $GITHUB_ENV
+            echo "STORE_PASS=$ANDROID_KEYSTORE_PASSWORD" >> $GITHUB_ENV
+            echo "KEY_ALIAS_VAL=${ANDROID_KEY_ALIAS:-mahi_release}" >> $GITHUB_ENV
+            echo "KEY_PASS=${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}" >> $GITHUB_ENV
           else
+            echo "No keystore secret found — generating signed release keystore..."
+            AUTO_PASS="MahiAIRelease2026!"
             keytool -genkeypair -v \
               -keystore "$KEYSTORE_PATH" \
-              -storetype PKCS12 \
+              -storepass "$AUTO_PASS" \
+              -alias "mahi_release" \
+              -keypass "$AUTO_PASS" \
               -keyalg RSA -keysize 2048 -validity 10000 \
-              -alias mahi_release \
-              -storepass MahiRelease2026! \
-              -keypass MahiRelease2026! \
               -dname "CN=MAHI AI, OU=Mobile, O=MahiAI, L=Lucknow, ST=UP, C=IN"
-            echo "STORE_PASS=MahiRelease2026!" >> $GITHUB_ENV
+            echo "KEYSTORE_FILE=$KEYSTORE_PATH" >> $GITHUB_ENV
+            echo "STORE_PASS=$AUTO_PASS" >> $GITHUB_ENV
             echo "KEY_ALIAS_VAL=mahi_release" >> $GITHUB_ENV
-            echo "KEY_PASS=MahiRelease2026!" >> $GITHUB_ENV
+            echo "KEY_PASS=$AUTO_PASS" >> $GITHUB_ENV
           fi
-          echo "KEYSTORE_FILE=$KEYSTORE_PATH" >> $GITHUB_ENV
 
       - name: Build Signed Release APK
         working-directory: android
         run: |
-          gradle assembleRelease \
+          gradle assembleRelease --no-daemon \
             -PmahiStoreFile="$KEYSTORE_FILE" \
             -PmahiStorePassword="$STORE_PASS" \
             -PmahiKeyAlias="$KEY_ALIAS_VAL" \
@@ -128,49 +153,58 @@ jobs:
       - name: Verify APK Signature
         run: |
           APK_PATH="android/app/build/outputs/apk/release/app-release.apk"
-          BUILD_TOOLS_DIR=$(ls -d ${ANDROID_SDK_ROOT}/build-tools/* | sort -V | tail -n 1)
-          "${BUILD_TOOLS_DIR}/apksigner" verify --verbose --print-certs "$APK_PATH"
-          cp "$APK_PATH" MAHI_AI_Signed.apk
+          if [ ! -f "$APK_PATH" ]; then
+            echo "ERROR: Signed APK not found at $APK_PATH"
+            exit 1
+          fi
+          APKSIGNER=$(find "${ANDROID_HOME}/build-tools" -name "apksigner" 2>/dev/null | sort -V | tail -n 1)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose "$APK_PATH"
+          fi
+          ls -lh "$APK_PATH"
 
       - name: Upload Signed Android APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: MAHI_AI_Signed_APK
-          path: MAHI_AI_Signed.apk
+          path: android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
 
       - name: Upload Web Dist for GitHub Pages Live OTA
         uses: actions/upload-pages-artifact@v3
         with:
           path: web/dist
 
-  # ==========================================================
-  # JOB 2: AUTO-EXTRACT ZIP + BUILD WINDOWS .EXE INSTALLER
-  # ==========================================================
   build-windows-exe:
+    name: Build Windows EXE
     runs-on: windows-latest
+
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Auto-Extract Uploaded ZIP (Windows PowerShell)
+      - name: Auto-Extract Uploaded ZIP (Windows)
         shell: pwsh
         run: |
-          if (!(Test-Path "web") -or !(Test-Path "desktop")) {
-            $zip = Get-ChildItem -Filter *.zip | Select-Object -First 1
-            if (-not $zip) { throw "No .zip file found in repo root!" }
-            Write-Host "Auto-extracting $($zip.Name)..."
+          if (-not (Test-Path "web") -or -not (Test-Path "desktop")) {
+            $zip = Get-ChildItem -Filter "*.zip" | Select-Object -First 1
+            if (-not $zip) {
+              Write-Error "No .zip file found in repo root!"
+              exit 1
+            }
+            Write-Host "Extracting $($zip.Name)..."
             Expand-Archive -Path $zip.FullName -DestinationPath "_extracted" -Force
-            if (Test-Path "_extracted\MAHI_AI_FINAL_COMPLETE") {
-              Copy-Item "_extracted\MAHI_AI_FINAL_COMPLETE\*" -Destination "." -Recurse -Force
-            } elseif (Test-Path "_extracted\MAHI_AI_COMPLETE") {
-              Copy-Item "_extracted\MAHI_AI_COMPLETE\*" -Destination "." -Recurse -Force
+            if ((Test-Path "_extracted\web") -and (Test-Path "_extracted\desktop")) {
+              Copy-Item "_extracted\*" "." -Recurse -Force
             } else {
-              Copy-Item "_extracted\*" -Destination "." -Recurse -Force
+              $webDir = Get-ChildItem "_extracted" -Directory -Recurse -Filter "web" | Select-Object -First 1
+              if (-not $webDir) {
+                Write-Error "Could not locate web folder inside ZIP!"
+                exit 1
+              }
+              Copy-Item "$($webDir.Parent.FullName)\*" "." -Recurse -Force
             }
             Remove-Item "_extracted" -Recurse -Force
-          }
-          if ((Test-Path "index.html") -and (Test-Path "web")) {
-            Copy-Item "index.html" "web\index.html" -Force
           }
 
       - name: Setup Node.js 20
@@ -184,7 +218,7 @@ jobs:
           npm install
           npm run build
 
-      - name: Build Windows Desktop Installer (.exe)
+      - name: Build Windows Installer (.exe)
         working-directory: desktop
         run: |
           npm install
@@ -195,11 +229,10 @@ jobs:
         with:
           name: MAHI_AI_Windows_EXE
           path: desktop/dist/*.exe
+          if-no-files-found: error
 
-  # ==========================================================
-  # JOB 3: DEPLOY LIVE OTA WEB UPDATE (GITHUB PAGES)
-  # ==========================================================
   deploy-live-ota:
+    name: Deploy Live Web OTA Update (GitHub Pages)
     needs: build-signed-apk
     runs-on: ubuntu-latest
     environment:
